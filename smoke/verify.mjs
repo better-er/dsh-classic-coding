@@ -28,9 +28,7 @@ check('inject 为空，读写交给内置与自注册通道', Array.isArray(host
 const root = await mkdtemp(join(tmpdir(), 'cc-verify-'))
 
 let routeHandler = null
-let rejection = undefined
 const scope = {
-  connection: { requestRejection: () => rejection },
   webServer: { register(route) { routeHandler = route.handler; return () => {} } },
   effect(cb) { return cb() },
   inject(deps, cb) { cb(scope) },
@@ -97,10 +95,6 @@ check('未知端点 bad-request', unknown.ok === false && unknown.error.code ===
 
 const notFound = await fetch('http://127.0.0.1:' + port + '/classic-coding/')
 check('空端点 404', notFound.status === 404, notFound.status)
-rejection = 401
-const unauth = await fetch('http://127.0.0.1:' + port + '/classic-coding/writeFile', { method: 'POST', body: '{}' })
-check('未授权 401', unauth.status === 401, unauth.status)
-rejection = undefined
 const plain = await fetch('http://127.0.0.1:' + port + '/classic-coding/writeFile', {
   method: 'POST',
   headers: { 'content-type': 'text/plain' },

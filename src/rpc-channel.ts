@@ -2,7 +2,7 @@
  * 在 webServer 上自注册一条 connection 风格的 RPC 通道。
  *
  * dsh 0.1.5 的 connection.rpc.handle 会在登记路由时解析 webServer，实测任何插件上下文都抛 `cannot get property "webServer" without inject`，官方自身也从不走该路径。
- * 因此这里直接向 webServer 注册 prefix 路由，复用 connection.requestRejection 的 Host 校验与浏览器鉴权，并实现同样的 client-request/server-response 信封。
+ * 因此这里直接向 webServer 注册 prefix 路由，鉴权由 webServer 在派发前完成，这里只实现 client-request/server-response 信封。
  *
  * @module dsh-classic-coding/rpc-channel
  */
@@ -30,11 +30,6 @@ interface WebServerFace {
   }): () => void
 }
 
-/** connection 服务的最小面，仅用请求信任判定。 */
-interface ConnectionFace {
-  requestRejection(request: { headers: IncomingMessage['headers'] }): 401 | 403 | undefined
-}
-
 /** 可注入上下文的最小面。 */
 interface Injectable {
   inject(deps: string[], callback: (scope: unknown) => void): unknown
@@ -42,7 +37,6 @@ interface Injectable {
 
 /** 注入作用域的最小面。 */
 interface Scope {
-  connection: ConnectionFace
   webServer: WebServerFace
   effect(callback: () => (() => void) | undefined, label: string): unknown
 }
@@ -62,19 +56,19 @@ const JSON_MIME = 'application/json'
 class PayloadTooLargeError extends Error {}
 
 /**
- * 挂载一条 RPC 通道。webServer 或 connection 缺席时不挂载，其余功能不受影响。
+ * 挂载一条 RPC 通道。webServer 缺席时不挂载，其余功能不受影响。
  * @param ctx - 插件上下文。
  * @param channel - 绝对通道前缀，例如 /classic-coding。
  * @param handler - 端点处理器。
  */
 export function mountRpcChannel(ctx: Injectable, channel: string, handler: RpcChannelHandler): void {
-  ctx.inject(['connection', 'webServer'], (raw) => {
+  ctx.inject(['webServer'], (raw) => {
     const scope = raw as Scope
     scope.effect(
       () => scope.webServer.register({
         kind: 'prefix',
         path: channel,
-        handler: (req, res) => serve(scope.connection, channel, handler, req, res),
+        handler: (req, res) => serve(channel, handler, req, res),
       }),
       `${channel}: rpc channel`,
     )
@@ -82,26 +76,18 @@ export function mountRpcChannel(ctx: Injectable, channel: string, handler: RpcCh
 }
 
 /**
- * 处理一次 HTTP 请求：信任与鉴权、端点解析、信封校验、结果回写。
- * @param connection - connection 服务，用其信任判定。
+ * 处理一次 HTTP 请求：端点解析、信封校验、结果回写。鉴权由 webServer 在派发前完成。
  * @param channel - 本通道前缀。
  * @param handler - 端点处理器。
  * @param req - node 请求。
  * @param res - node 响应。
  */
 async function serve(
-  connection: ConnectionFace,
   channel: string,
   handler: RpcChannelHandler,
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<void> {
-  const rejection = connection.requestRejection(req)
-  if (rejection !== undefined) {
-    res.writeHead(rejection)
-    res.end(rejection === 401 ? 'unauthorized' : 'forbidden')
-    return
-  }
   if (req.method !== 'POST') return missing(res)
   const pathname = new URL(req.url ?? '/', 'http://localhost').pathname
   const prefix = `${channel}/`
