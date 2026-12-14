@@ -101,17 +101,27 @@ const remote = {
   },
 }
 const registrations = []
+let registeredShortcut = null
 const slots = {
   inject(name, callback) { callback() },
   register(options, component) { registrations.push({ options, component }); return () => {} },
+}
+const shortcuts = {
+  catalog: {
+    getSnapshot: () => [{ id: 'classicCoding.toggle', keys: ['Ctrl', '+', 'Alt', '+', 'E'], aria: 'Control+Alt+E' }],
+    subscribe: () => () => {},
+  },
+  register(command) { registeredShortcut = command; return () => {} },
 }
 const clientCtx = {
   get(service) {
     if (service === 'slots') return slots
     if (service === 'remote') return remote
+    if (service === 'shortcuts') return shortcuts
     return undefined
   },
   effect(callback) { callback() },
+  inject(deps, callback) { callback(clientCtx) },
 }
 const fetchMock = async (url, init) => {
   writes.push(JSON.parse(init.body))
@@ -420,6 +430,70 @@ await tick(40)
 check('代码视图未改动保存不写盘', writes.length === writesBeforeCode, writes.length)
 check('代码视图保存后退出可编辑', cloneHost() === null)
 codeReactRoot.unmount()
+
+console.log('[编辑] 新版文件预览 CodeMirror 6')
+const writesBeforeCm = writes.length
+const cmAddress = 'dsh-resource://file/session/s1/new-preview.ts'
+const cmRoot = document.createElement('div')
+cmRoot.setAttribute('data-textpreview-state', 'text')
+cmRoot.setAttribute('data-textpreview-url', cmAddress)
+cmRoot.innerHTML = [
+  '<div data-textpreview-content><div data-textpreview-body data-textpreview-wrap><div data-code-preview>',
+  '<div class="editor"><div class="cm-editor"><div class="cm-scroller"><div class="cm-gutters"></div>',
+  '<div class="cm-content" aria-readonly="true">',
+  '<div class="cm-line"><span class="tok-keyword">const</span> a = 1</div>',
+  '<div class="cm-line"><br></div>',
+  '<div class="cm-line">const b = 2</div>',
+  '</div></div></div></div></div></div></div>',
+].join('')
+const cmToolbar = document.createElement('div')
+cmRoot.append(cmToolbar)
+document.body.append(cmRoot)
+
+const cmReactRoot = createRoot(cmToolbar)
+cmReactRoot.render(React.createElement(component, {
+  content: { kind: 'text', eof: true },
+  useTabInfo: () => ({ tab: { contentId: cmAddress, signal: new AbortController().signal } }),
+}))
+await tick()
+const cmEditButton = cmToolbar.querySelector('.dsh-cc-edit-action')
+cmEditButton.click()
+await tick()
+const cmEntered = cloneHost()
+check('新版预览可编辑且保留高亮', cmEntered !== null && cmEntered.getAttribute('contenteditable') === 'plaintext-only' && cmEntered.querySelector('.tok-keyword') !== null)
+check('新版预览挂在 .cm-editor 外侧', cmEntered !== null && cmEntered.parentElement.parentElement.className === 'editor')
+cmEntered.querySelectorAll('.cm-line')[0].textContent = 'const a = 42'
+cmToolbar.querySelector('.dsh-cc-save').click()
+await tick(40)
+check('新版预览保存保留空行与末尾换行', writes.length === writesBeforeCm + 1 && writes[writes.length - 1].payload.content === 'const a = 42\n\nconst b = 2\n')
+
+// 虚拟化场景：DOM 仅渲染后两行高亮节点与顶部 cm-gap，只编辑可见高亮片段并在保存时拼回原文。
+cmRoot.querySelector('.cm-content').innerHTML = '<div class="cm-gap"></div><div class="cm-line"><br></div><div class="cm-line"><span class="tok-keyword">const</span> b = 2</div>'
+cmEditButton.click()
+await tick()
+const virtEntered = cloneHost()
+check('虚拟化只留高亮切片且保留行号偏移', virtEntered !== null && virtEntered.querySelectorAll('.cm-line').length === 2 && virtEntered.querySelector('.tok-keyword') !== null && virtEntered.style.counterReset === 'dsh-cc-line 1')
+virtEntered.querySelectorAll('.cm-line')[1].textContent = 'const b = 99'
+cmToolbar.querySelector('.dsh-cc-save').click()
+await tick(40)
+check('虚拟化保存拼回前文不截断', writes.length === writesBeforeCm + 2 && writes[writes.length - 1].payload.content === 'const a = 1\n\nconst b = 99\n')
+
+console.log('[编辑] 快捷键切换修改模式')
+check('已注册快捷键命令', registeredShortcut !== null && registeredShortcut.id === 'classicCoding.toggle')
+check('悬停提示包含快捷键', cmEditButton.title === '古法编程：修改文件 Ctrl + Alt + E' && cmEditButton.getAttribute('aria-keyshortcuts') === 'Control+Alt+E', cmEditButton.title)
+const enterRes = registeredShortcut.resolve({ target: cmRoot.querySelector('.cm-content') })
+check('快捷键命中预览并进入修改', enterRes.status === 'handled')
+if (enterRes.status === 'handled') enterRes.run()
+await tick()
+check('快捷键触发后进入可编辑', cloneHost() !== null)
+const exitRes = registeredShortcut.resolve({ target: null })
+check('快捷键再次触发可退出', exitRes.status === 'handled')
+if (exitRes.status === 'handled') exitRes.run()
+await tick()
+check('快捷键退出后关闭编辑区', cloneHost() === null)
+
+cmReactRoot.unmount()
+cmRoot.remove()
 
 reactRoot.unmount()
 window.close()
