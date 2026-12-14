@@ -74,10 +74,41 @@ interface SlotsService {
   ): () => void
 }
 
+/** 快捷键目录项最小面，用于读取当前生效的键帽文本与无障碍声明。 */
+interface ShortcutCatalogEntry {
+  readonly id: string
+  readonly keys: readonly string[]
+  readonly aria?: string
+}
+
+/** 可观察的快捷键目录最小面。 */
+interface ShortcutCatalog {
+  getSnapshot(): readonly ShortcutCatalogEntry[]
+  subscribe(listener: () => void): () => void
+}
+
+/** 快捷键注册表最小面，可选注入。 */
+interface ShortcutsService {
+  readonly catalog?: ShortcutCatalog
+  register(command: {
+    id: string
+    label: () => string
+    aliases: readonly string[]
+    defaults: Readonly<Record<string, { code: string; modifiers: readonly string[] }>>
+    regions: readonly string[]
+    modals: readonly string[]
+    resolve(context: { target: Element | null }):
+      | { status: 'handled'; run(): void }
+      | { status: 'blocked'; reason: string }
+      | { status: 'pass' }
+  }): () => void
+}
+
 /** 客户端插件上下文最小面。 */
 interface ClientContext {
   get(service: string): unknown
   effect(callback: () => (() => void) | void): void
+  inject?(dependencies: string[], callback: (scope: ClientContext) => void): void
 }
 
 /** 框架注入文档动作组件的 tab 信息钩子，由 slot 声明里的 hooks.tabInfo 转换为 useTabInfo。 */
@@ -96,6 +127,17 @@ interface DocumentActionProps {
 
 /** 当前 remote 服务，由 apply 赋值，文档动作经闭包外的它读取整份文件。 */
 let remote: RemoteService | null = null
+
+/** 切换修改模式的快捷键命令 id 与当前生效的快捷键目录。 */
+const TOGGLE_SHORTCUT_ID = 'classicCoding.toggle'
+let shortcutCatalog: ShortcutCatalog | null = null
+
+/** 读取当前生效的切换快捷键文本与 aria 声明；未绑定或未挂载快捷键服务时为空。 */
+function readToggleShortcut(): { text: string; aria?: string } {
+  const entry = shortcutCatalog?.getSnapshot().find(function (item) { return item.id === TOGGLE_SHORTCUT_ID })
+  if (entry === undefined || entry.keys.length === 0) return { text: '' }
+  return { text: entry.keys.join(' '), aria: entry.aria }
+}
 
 // ─── RPC 调用 ──────────────────────────────────────────
 
@@ -150,6 +192,10 @@ const CSS = [
   '.dsh-cc-editing:focus{outline:none}',
   '.dsh-cc-clip{position:fixed;z-index:1000;overflow:auto;overscroll-behavior:contain}',
   '.dsh-cc-clip>*{min-height:100%}',
+  '.dsh-cc-clip .dsh-cc-cm-content{counter-reset:dsh-cc-line;padding:12px 0;font:var(--dsw-font-markdown-code-block);color:var(--dsw-alias-label-primary);box-sizing:border-box;white-space:pre}',
+  '.dsh-cc-clip .dsh-cc-cm-content.dsh-cc-cm-wrap{white-space:pre-wrap;overflow-wrap:anywhere}',
+  '.dsh-cc-clip .dsh-cc-cm-content>.cm-line,.dsh-cc-clip .dsh-cc-cm-content>div{position:relative;padding:0 16px 0 calc(var(--dsh-cc-gutter-w,40px) + 8px);box-sizing:border-box}',
+  '.dsh-cc-clip .dsh-cc-cm-content>.cm-line::before,.dsh-cc-clip .dsh-cc-cm-content>div::before{counter-increment:dsh-cc-line;content:counter(dsh-cc-line);position:absolute;left:0;top:0;width:var(--dsh-cc-gutter-w,40px);padding:0 8px 0 16px;box-sizing:border-box;text-align:right;color:var(--dsw-alias-label-tertiary);user-select:none;pointer-events:none}',
   '.dsh-cc-conflict-mask{position:fixed;inset:0;z-index:2000;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.45)}',
   '.dsh-cc-conflict{width:min(360px,calc(100vw - 48px));padding:16px;border:1px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font-family:inherit;box-shadow:0 12px 32px rgba(0,0,0,.35)}',
   '.dsh-cc-conflict-title{margin:0 0 6px;font-size:14px;font-weight:600;line-height:1.5}',
@@ -198,6 +244,9 @@ interface EditSession {
   absolutePath: string
   /** 原文件内容，未改动时直接退出而不写盘。 */
   original: string
+  /** 虚拟化只编辑局部视口时，视口之前与之后的原文片段；完整编辑时均为空串。 */
+  prefix: string
+  suffix: string
   /** 打开时的文件版本，保存前用它判断文件是否被外部改过。 */
   version: string
   /** 会话 id 与相对路径，保存前重读版本要用。 */
@@ -264,6 +313,14 @@ function saveText(current: string, original: string): string {
   return body + trailing
 }
 
+/** 取出编辑区对应的整份文本；虚拟化场景下把修改后的可见片段拼回原文前后段。 */
+function sessionText(session: EditSession): string {
+  const raw = readHostText(session.clone)
+  if (session.prefix === '' && session.suffix === '') return raw
+  const body = raw.endsWith('\n') ? raw.slice(0, -1) : raw
+  return session.prefix + body + session.suffix
+}
+
 /** 退出修改：移除克隆与监听，恢复原正文可见。 */
 function closeSession(session: EditSession): void {
   if (session.closed) return
@@ -279,12 +336,15 @@ function closeSession(session: EditSession): void {
   if (activeSession === session) activeSession = null
 }
 
-/** 找到当前预览里承载源码的节点。 */
+/** 找到当前预览里承载源码的节点；兼容旧版代码、新版 CodeMirror 6 与纯文本预览。 */
 function editableHost(root: HTMLElement): HTMLElement | null {
-  const code = root.querySelector('[data-code-preview] pre')
-  if (code instanceof HTMLElement) return code
-  const plain = root.querySelector('[data-textpreview-plain]')
-  return plain instanceof HTMLElement ? plain : null
+  const host = root.querySelector('[data-code-preview] pre, [data-code-preview] .cm-content, [data-textpreview-plain]')
+  return host instanceof HTMLElement ? host : null
+}
+
+/** 编辑区裁剪容器的挂载父节点；新版挂在 .cm-editor 外侧以保留样式作用域并避开其内部管理。 */
+function mountOf(host: HTMLElement): HTMLElement {
+  return host.closest('.cm-editor')?.parentElement ?? host.parentElement ?? document.body
 }
 
 /** 把光标放到正文开头，进入修改后可以直接输入。 */
@@ -345,6 +405,24 @@ function backgroundOf(host: HTMLElement): string {
  * @returns 编辑区是否拿到了可用的尺寸。
  */
 function layoutClip(clip: HTMLElement, clone: HTMLElement, host: HTMLElement): boolean {
+  const scroller = host.closest<HTMLElement>('.cm-scroller')
+  if (scroller !== null) {
+    const rect = scroller.getBoundingClientRect()
+    const width = Math.max(0, Math.round(rect.width))
+    const height = Math.max(0, Math.round(rect.height))
+    const wrapped = host.closest('[data-textpreview-wrap]') !== null
+    clip.style.left = Math.round(rect.left) + 'px'
+    clip.style.top = Math.round(rect.top) + 'px'
+    clip.style.width = width + 'px'
+    clip.style.height = height + 'px'
+    clip.style.overflowX = wrapped ? 'hidden' : 'auto'
+    clone.classList.toggle('dsh-cc-cm-wrap', wrapped)
+    clone.style.width = wrapped ? '100%' : 'max-content'
+    clone.style.minWidth = '100%'
+    const gutterWidth = Math.round(scroller.querySelector('.cm-gutters')?.getBoundingClientRect().width ?? 0)
+    if (gutterWidth > 0) clone.style.setProperty('--dsh-cc-gutter-w', gutterWidth + 'px')
+    return height > 0 && width > 0
+  }
   const hostRect = host.getBoundingClientRect()
   const view = scrollportOf(host)
   const viewRect = view === null
@@ -441,13 +519,12 @@ function trackClip(session: EditSession): void {
     if (current !== null && current !== session.host) session.host = current
     if (!session.clip.isConnected) {
       // 预览连父容器一起换了，把克隆挂回新正文旁边，样式上下文随之恢复。
-      const mount = session.host.parentElement ?? document.body
-      mount.append(session.clip)
+      mountOf(session.host).append(session.clip)
     }
     // 原正文不隐藏，编辑区用不透明背景盖住它。算不出可用尺寸时就把编辑区收起来，
     // 让原正文露出来；预览重渲染期间会短暂量不到尺寸，下一轮同步自己恢复。
     session.clip.style.display = ''
-    const hostRect = session.host.getBoundingClientRect()
+    const hostRect = (session.host.closest<HTMLElement>('.cm-scroller') ?? session.host).getBoundingClientRect()
     // 两边都量不出几何说明当前环境没有布局，不能据此判定失败，交给真实渲染去量。
     const measurable = hostRect.width > 1 && hostRect.height > 1
     if (measurable && !syncClip(session)) {
@@ -465,23 +542,18 @@ function trackClip(session: EditSession): void {
 }
 
 /**
- * 两种预览的换行都要整理。
+ * 各类预览的换行都要整理。
  *
- * 纯文本预览每行是块级元素，行文本带行尾换行；代码预览每行是块级 span.line，
- * 行内带尾随换行，行与行之间还夹一个只有换行的文本节点。可编辑区被套上 pre-wrap 后，
- * 这些换行都会再占一行，表现为双倍行距，读回文本也多出空行。
- *
- * 所以先删掉只有换行的文本节点，再去掉每行的行尾换行；空行补零宽字符撑住高度，保存时移除。
+ * 纯文本、旧版代码与新版 CodeMirror 6 的行节点结构不同：前两者带多余换行文本，
+ * 新版空行放单个 BR 撑高。整理后统一用零宽字符撑住空行，保存时移除。
  * @param host - 可编辑的预览正文。
  */
 function prepareHost(host: HTMLElement): void {
   // 可编辑区会被浏览器套上 pre-wrap，块级行之间单独成节点的换行会再占一行。
   removeNewlineText(host)
-  // 纯文本预览的行带 data-textpreview-line，代码预览的行是 shiki 的 .line。
-  // 两者都把换行写进行文本，可编辑状态下行尾换行同样会再占一行。
-  for (const line of Array.from(host.querySelectorAll<HTMLElement>('[data-textpreview-line], .line'))) {
+  for (const line of Array.from(host.querySelectorAll<HTMLElement>('[data-textpreview-line], .line, .cm-line'))) {
     trimTrailingNewline(line)
-    if ((line.textContent ?? '') === '') line.textContent = '\u200b'
+    if ((line.textContent ?? '') === '' && line.childNodes.length <= 1) line.textContent = '\u200b'
     // 进入时样式可算，把行盒判定记在元素上。切走后编辑区可能连同父容器被摘出文档，
     // 那时读不回计算样式，代码预览的 .line 会被误判成行内元素，换行就全丢了。
     if (isBlockElement(line)) line.dataset.ccBlock = '1'
@@ -520,9 +592,60 @@ function isBlockElement(el: Element): boolean {
 
 /** 记下行盒判定；必须在元素已挂进文档时调用，脱离文档读不到计算样式。 */
 function markBlockLines(host: HTMLElement): void {
-  for (const line of Array.from(host.querySelectorAll<HTMLElement>('[data-textpreview-line], .line'))) {
+  for (const line of Array.from(host.querySelectorAll<HTMLElement>('[data-textpreview-line], .line, .cm-line'))) {
     if (isBlockElement(line)) line.dataset.ccBlock = '1'
   }
+}
+
+/** 构造可编辑克隆；新版始终保留 CodeMirror 高亮节点，虚拟化时定位可见切片并在保存时拼回原文，不做纯文本回退。 */
+function cloneEditable(host: HTMLElement, text: string): { clone: HTMLElement; prefix: string; suffix: string; startLine: number } | string {
+  const candidate = host.cloneNode(true)
+  if (!(candidate instanceof HTMLElement)) return '当前预览的正文无法复制'
+  if (!host.classList.contains('cm-content')) {
+    copyLayoutStyles(host, candidate)
+    prepareHost(candidate)
+    return { clone: candidate, prefix: '', suffix: '', startLine: 0 }
+  }
+  candidate.removeAttribute('aria-readonly')
+  candidate.removeAttribute('style')
+  prepareHost(candidate)
+  candidate.classList.add('dsh-cc-cm-content')
+  copyLayoutStyles(host, candidate)
+  if (host.querySelector('.cm-gap') === null && sameText(readHostText(candidate), text)) {
+    return { clone: candidate, prefix: '', suffix: '', startLine: 0 }
+  }
+  // 取最长的一段连续 .cm-line，即当前视口的高亮内容，其余辅助节点与零散选区行丢弃。
+  let best: HTMLElement[] = []
+  let current: HTMLElement[] = []
+  for (const child of Array.from(candidate.children)) {
+    if (child instanceof HTMLElement && child.classList.contains('cm-line')) {
+      current.push(child)
+      if (current.length > best.length) best = current
+    } else {
+      current = []
+    }
+  }
+  if (best.length === 0) return '当前预览没有可编辑的正文'
+  const normalized = text.replace(/\r\n?/g, '\n')
+  const body = normalized.endsWith('\n') ? normalized.slice(0, -1) : normalized
+  const allLines = body.split('\n')
+  const sliceTexts = best.map(readHostText)
+  let start = -1
+  for (let i = 0; i <= allLines.length - sliceTexts.length; i++) {
+    if (allLines[i] !== sliceTexts[0]) continue
+    let ok = true
+    for (let j = 1; j < sliceTexts.length; j++) {
+      if (allLines[i + j] !== sliceTexts[j]) { ok = false; break }
+    }
+    if (ok) { start = i; break }
+  }
+  if (start < 0) return '文件已变化，请先刷新预览后再进入修改'
+  candidate.replaceChildren(...best)
+  if (start > 0) candidate.style.counterReset = 'dsh-cc-line ' + start
+  const end = start + best.length
+  const prefix = start > 0 ? allLines.slice(0, start).join('\n') + '\n' : ''
+  const suffix = end < allLines.length ? '\n' + allLines.slice(end).join('\n') : ''
+  return { clone: candidate, prefix, suffix, startLine: start }
 }
 
 /**
@@ -586,10 +709,9 @@ function openSession(
 ): EditSession | string {
   const host = editableHost(root)
   if (host === null) return '当前预览没有可编辑的正文'
-  const clone = host.cloneNode(true)
-  if (!(clone instanceof HTMLElement)) return '当前预览的正文无法复制'
-  copyLayoutStyles(host, clone)
-  prepareHost(clone)
+  const built = cloneEditable(host, text)
+  if (typeof built === 'string') return built
+  const { clone, prefix, suffix, startLine } = built
 
   const clip = document.createElement('div')
   clip.className = 'dsh-cc-clip'
@@ -598,10 +720,9 @@ function openSession(
   clip.append(clone)
   // 先按当前矩形摆好再挂上去，第一帧就不会闪到别处。
   layoutClip(clip, clone, host)
-  // 挂在原正文的父容器里，克隆才能继承 .md-code-block 之类提供的行样式与行号；
+  // 挂在原正文的样式作用域里，克隆才能继承行样式、行号与语法高亮；
   // 定位仍用固定定位，不占文档流。
-  const mount = host.parentElement ?? document.body
-  mount.append(clip)
+  mountOf(host).append(clip)
   // 挂进文档之后才读得到计算样式，行盒判定补记在这里才准。
   markBlockLines(clone)
 
@@ -609,6 +730,8 @@ function openSession(
     address: address,
     absolutePath: absolutePath,
     original: text,
+    prefix: prefix,
+    suffix: suffix,
     version: version,
     sessionId: sessionId,
     path: path,
@@ -628,9 +751,16 @@ function openSession(
   clone.spellcheck = false
   // 先按原预览的滚动位置摆好编辑区，再放光标：光标落在可见区首行，
   // 浏览器就不会为显示光标把编辑区滚回顶部，切换时位置不会跳。
-  const view = scrollportOf(host)
-  const scrollTop = view === null ? 0 : Math.max(0, Math.round(view.getBoundingClientRect().top - host.getBoundingClientRect().top))
+  const scroller = host.closest<HTMLElement>('.cm-scroller')
+  const view = scroller ?? scrollportOf(host)
+  const firstCmLine = scroller === null ? null : host.querySelector<HTMLElement>('.cm-line')
+  const scrollTop = scroller !== null
+    ? startLine > 0 && firstCmLine !== null
+      ? Math.max(0, Math.round(scroller.getBoundingClientRect().top - firstCmLine.getBoundingClientRect().top + 12))
+      : Math.round(scroller.scrollTop)
+    : view === null ? 0 : Math.max(0, Math.round(view.getBoundingClientRect().top - host.getBoundingClientRect().top))
   clip.scrollTop = scrollTop
+  if (scroller !== null) clip.scrollLeft = Math.round(scroller.scrollLeft)
   clone.focus({ preventScroll: true })
   placeCaretAtVisibleStart(clip, clone)
   clip.scrollTop = scrollTop
@@ -653,6 +783,7 @@ function EditAction(props: DocumentActionProps): React.ReactElement {
   const mountedRef = React.useRef(true)
   const [editing, setEditing] = React.useState(activeSession !== null && activeSession.address === info.tab.contentId)
   const [busy, setBusy] = React.useState(false)
+  const [shortcut, setShortcut] = React.useState(readToggleShortcut)
 
   /** 关闭会话并同步按键状态。 */
   function closeAndReset(session: EditSession): void {
@@ -674,7 +805,7 @@ function EditAction(props: DocumentActionProps): React.ReactElement {
   async function cancelSession(session: EditSession): Promise<void> {
     const root = currentRoot(session)
     prepareHost(session.clone)
-    const changed = !sameText(readHostText(session.clone), session.original)
+    const changed = !sameText(sessionText(session), session.original)
     if (changed) {
       // 和切走标签时同一套选择：能直接保存，也能留在编辑模式。
       const choice = await askAway()
@@ -797,7 +928,7 @@ function EditAction(props: DocumentActionProps): React.ReactElement {
   /** 切到别的标签页：没改直接退出，有改问保存、放弃还是保留。 */
   async function handleAway(session: EditSession): Promise<void> {
     if (session.closed) return
-    if (sameText(readHostText(session.clone), session.original)) {
+    if (sameText(sessionText(session), session.original)) {
       closeAndReset(session)
       return
     }
@@ -826,12 +957,11 @@ function EditAction(props: DocumentActionProps): React.ReactElement {
     // 切走时预览可能重渲染换掉了父容器，编辑区跟着被摘出文档。那时读不回计算样式，
     // 行盒会被误判，换行全丢；先挂回文档再整理正文。
     if (!session.clip.isConnected) {
-      const mount = session.host.parentElement ?? document.body
-      mount.append(session.clip)
+      mountOf(session.host).append(session.clip)
     }
     prepareHost(session.clone)
     markBlockLines(session.clone)
-    const current = readHostText(session.clone)
+    const current = sessionText(session)
     if (sameText(current, session.original)) {
       closeAndReset(session)
       return
@@ -884,6 +1014,11 @@ function EditAction(props: DocumentActionProps): React.ReactElement {
         void saveSession(session)
         return
       }
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'f') {
+        // 阻止冒泡到新版预览外层的搜索监听，避免后台 CodeMirror 搜索框抢走焦点。
+        event.stopPropagation()
+        return
+      }
       if (event.key !== 'Tab') return
       // 代码里 Tab 应当缩进而不是跳焦点。
       event.preventDefault()
@@ -914,7 +1049,7 @@ function EditAction(props: DocumentActionProps): React.ReactElement {
     // 另一个文件还在编辑中：先确认放弃，别把那份没保存的修改静默丢掉。
     const other = activeSession
     if (other !== null && other.address !== address) {
-      const changed = !sameText(readHostText(other.clone), other.original)
+      const changed = !sameText(sessionText(other), other.original)
       if (changed) {
         const choice = await showChoice('另一个文件还有未保存的修改', '放弃这些修改才能打开新的文件。要放弃吗？', [
           { label: '确定', value: 'discard', primary: true },
@@ -975,12 +1110,22 @@ function EditAction(props: DocumentActionProps): React.ReactElement {
     setEditing(session !== null && session.address === info.tab.contentId)
   }, [info.tab.contentId])
 
+  // 跟随设置在快捷键页里的自定义键位，实时更新悬停提示。
+  React.useEffect(function () {
+    const catalog = shortcutCatalog
+    if (catalog === null) return
+    setShortcut(readToggleShortcut())
+    return catalog.subscribe(function () { setShortcut(readToggleShortcut()) })
+  }, [])
+
+  const editLabel = editing ? '古法编程：取消修改' : '古法编程：修改文件'
   const editButton = React.createElement('button', {
     ref: buttonRef,
     type: 'button',
     className: 'dsh-cc-edit-action',
-    title: editing ? '古法编程：取消修改' : '古法编程：修改文件',
-    'aria-label': editing ? '古法编程：取消修改' : '古法编程：修改文件',
+    title: shortcut.text ? editLabel + ' ' + shortcut.text : editLabel,
+    'aria-label': editLabel,
+    'aria-keyshortcuts': shortcut.aria,
     'aria-pressed': editing,
     disabled: busy,
     onClick: editing ? cancel : function (): void { void enter() },
@@ -1020,6 +1165,20 @@ function EditAction(props: DocumentActionProps): React.ReactElement {
 }
 
 
+/** 为快捷键定位当前应触发的修改按键：优先退出编辑中的按钮，其次焦点所在预览，最后取可见预览。 */
+function findEditButton(target: Element | null): HTMLButtonElement | null {
+  if (activeSession !== null) {
+    const active = document.querySelector<HTMLButtonElement>('.dsh-cc-edit-action[aria-pressed="true"]')
+    if (active !== null) return active
+  }
+  const scoped = target?.closest('[data-textpreview-state]')?.querySelector<HTMLButtonElement>('.dsh-cc-edit-action')
+  if (scoped !== null && scoped !== undefined && !scoped.disabled) return scoped
+  for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>('.dsh-cc-edit-action'))) {
+    if (!btn.disabled && btn.getClientRects().length > 0) return btn
+  }
+  return null
+}
+
 // ─── 插件入口 ──────────────────────────────────────────
 
 /** 插件名，与 cordis.patch.yml 的 name 一致。 */
@@ -1058,6 +1217,37 @@ export function apply(ctx: ClientContext): void {
       })
     })
   }
+
+  ctx.inject?.(['shortcuts'], function (scope: ClientContext) {
+    const shortcuts = scope.get('shortcuts') as ShortcutsService | undefined
+    if (!shortcuts) return
+    scope.effect(function () {
+      shortcutCatalog = shortcuts.catalog ?? null
+      const dispose = shortcuts.register({
+        id: TOGGLE_SHORTCUT_ID,
+        label: function () { return '古法编程：切换修改模式' },
+        aliases: ['classic coding', 'edit', '古法编程'],
+        defaults: {
+          'desktop:macos': { code: 'KeyE', modifiers: ['primary'] },
+          'desktop:windows': { code: 'KeyE', modifiers: ['primary'] },
+          'desktop:linux': { code: 'KeyE', modifiers: ['primary'] },
+          'web:macos': { code: 'KeyE', modifiers: ['primary', 'alt'] },
+          'web:windows': { code: 'KeyE', modifiers: ['primary', 'alt'] },
+        },
+        regions: ['page', 'editable'],
+        modals: [],
+        resolve: function ({ target }) {
+          const button = findEditButton(target)
+          if (button === null) return { status: 'blocked', reason: '当前没有可编辑的文件预览' }
+          return { status: 'handled', run: function () { button.click() } }
+        },
+      })
+      return function () {
+        shortcutCatalog = null
+        dispose()
+      }
+    })
+  })
 }
 
 const plugin = { name, inject, apply }
