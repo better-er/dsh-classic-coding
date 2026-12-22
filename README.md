@@ -72,8 +72,8 @@ pnpm build       # 产出 lib/index.js 与 lib/client.js
 pnpm test        # 产物冒烟与编辑回归
 ```
 
-## License
+## 许可
 
-[MIT](./LICENSE)
+本项目采用 [MITNC-1.0](./LICENSE)，允许修改、分发和商用。授权范围不包括 Anthropic 及第 2 条列明的其他主体。
 
 [![](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)
