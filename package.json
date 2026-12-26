@@ -1,6 +1,6 @@
 {
   "name": "dsh-classic-coding",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "description": "「DSH·古法编程」：在 DSH Web UI 内置文件预览里切换修改模式，直接编辑并保存工作区文本",
   "homepage": "https://space.bilibili.com/497200545",
   "author": {
@@ -62,7 +62,7 @@
     "smoke": "node smoke/verify.mjs"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh": "^0.3.0-rc.1"
+    "@deepseek-ai/dsh": "^0.4.0-rc.1"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

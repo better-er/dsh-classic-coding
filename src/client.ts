@@ -1185,7 +1185,7 @@ function findEditButton(target: Element | null): HTMLButtonElement | null {
 export const name = 'dsh-classic-coding'
 
 /** 依赖的客户端服务：槽位与远端命名空间及其 workspaceFiles 面。 */
-export const inject: string[] = ['slots', 'remote', 'remote.workspaceFiles']
+export const inject: string[] = ['slots', 'remote', 'remote:workspaceFiles']
 
 /**
  * 客户端 apply：给内置文档预览的工具栏加修改按键。
