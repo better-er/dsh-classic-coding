@@ -145,7 +145,7 @@ const mod = entry.factory((id) => {
 })
 check('默认导出为插件', mod.default && mod.default.name === 'dsh-classic-coding', mod.default && mod.default.name)
 check('具名导出 apply', typeof mod.apply === 'function')
-check('具名导出 inject', Array.isArray(mod.inject) && mod.inject.join(',') === 'slots,remote,remote.workspaceFiles', mod.inject)
+check('具名导出 inject', Array.isArray(mod.inject) && mod.inject.join(',') === 'slots,remote,remote:workspaceFiles', mod.inject)
 
 const injections = []
 const registrations = []
